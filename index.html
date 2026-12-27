@@ -103,6 +103,11 @@ main.holding .cast{right:28.5%}
 #sound svg{width:57%;filter:drop-shadow(0 2px #a45524)}
 #sound[aria-pressed=true] .cross,#sound[aria-pressed=false] .waves{display:none}
 #sound[aria-pressed=false] .cross{fill:#ff9284}
+[data-view=title] #sound[data-waiting]::after{
+  content:"轻触开启声音";position:absolute;left:125%;white-space:nowrap;
+  color:var(--ivory);font-size:clamp(12px,1.2cqw,17px);padding:.42em .72em;
+  background:#181633e8;box-shadow:0 0 0 1px #ffcf80;
+}
 [data-view=play] #sound{top:calc(4% + 7.4cqw);left:auto;right:4.5%}
 main:is([data-view=ready],[data-view=pause],[data-view=lost]) #sound{left:auto;right:4.5%;top:4.8%}
 #hint{position:absolute;bottom:1%;left:50%;transform:translateX(-50%);padding:.28em 1.4em;background:linear-gradient(90deg,transparent,#110d22ee 10% 90%,transparent);text-shadow:0 1px #1a0f19;font-weight:bold;font-size:1.25cqw;letter-spacing:.04em;white-space:nowrap;pointer-events:none}
@@ -529,29 +534,38 @@ if(typeof module!=='undefined')module.exports=soundBank;
 </script>
 <script>'use strict';
 // 网页从内嵌 MP3 解码，微信小游戏读包内文件。加载失败不阻塞画面或输入。
-function createGameSound(bank,platform){
+function createGameSound(bank,platform,onStateChange=()=>{}){
   const key='galio.sound.muted';
   const live=new Map(),buffers=new Map(),players=new Map();
-  const musicLevels={snow:.39,mine:.24,home:.5};
+  const musicLevels={snow:.39,mine:.52,home:.5};
   const inMine=()=>scene==='play'||scene==='ready'||scene==='pause';
   let mineOffset=0,pausedPlayer=null;
   let muted=false,started=false,hidden=false,context=null,scene='title',phase='',round=null;
   let sequence=0;
   try{muted=(platform?platform.getStorageSync(key):localStorage.getItem(key))==='1'}catch{}
 
+  function enabled(){
+    return started&&!muted&&Boolean(platform||(context&&context.state==='running'));
+  }
+  function refresh(){
+    sync();
+    onStateChange();
+  }
   function unlock(){
     if(muted||hidden)return;
-    started=true;
-    if(platform)return;
+    if(platform){started=true;return}
     try{
       if(!context){
         context=new (window.AudioContext||window.webkitAudioContext)();
+        context.onstatechange=refresh;
         for(const name of Object.keys(bank)){
           const bytes=Uint8Array.from(atob(bank[name]),c=>c.charCodeAt(0));
           buffers.set(name,context.decodeAudioData(bytes.buffer).catch(()=>null));
         }
       }
-      if(context.state!=='running')context.resume().catch(()=>{});
+      started=true;
+      // 自动播放被挂起时等待真实操作。不要把调用 resume 当作已经出声。
+      if(context.state!=='running')context.resume().then(refresh,onStateChange);
     }catch{/* 不支持 Web Audio 时仍可游玩 */}
   }
   function stop(name,fade=.025){
@@ -560,7 +574,7 @@ function createGameSound(bank,platform){
     if(voice&&voice.stop)voice.stop(fade);
   }
   function start(name,volume,rate=1,loop=false){
-    if(!started||muted||hidden||!bank[name])return;
+    if(!enabled()||hidden||!bank[name])return;
     if(loop&&live.has(name))return;
     stop(name);
     const voice={};
@@ -571,6 +585,7 @@ function createGameSound(bank,platform){
         let sound=players.get(name);
         if(!sound){
           sound=platform.createInnerAudioContext();
+          if(sound.onError)sound.onError(()=>live.delete(name));
           sound.src=bank[name];sound.loop=loop;
           players.set(name,sound);
         }
@@ -630,17 +645,22 @@ function createGameSound(bank,platform){
     start('winch',item&&item.kind==='rock' ? .44 : .36,rate,true);
   }
   return {
-    get enabled(){return started&&!muted},
-    wake(){unlock();sync()},
+    get enabled(){return enabled()},
+    get waiting(){return !muted&&!enabled()},
+    wake(){unlock();refresh()},
     toggle(){
-      muted=started&&!muted;
+      muted=enabled();
       try{
         if(platform)platform.setStorageSync(key,muted?'1':'0');
         else localStorage.setItem(key,muted?'1':'0');
       }catch{}
-      unlock();sync();
+      unlock();refresh();
     },
-    background(value){hidden=value;sync()},
+    background(value){
+      hidden=value;
+      if(!hidden)unlock();
+      refresh();
+    },
     show(next,mine){
       scene=next;round=mine;
       if(!inMine()){
@@ -680,9 +700,10 @@ if(typeof module!=='undefined')module.exports=createGameSound;
 const $=s=>document.querySelector(s);
 const app=$('#game'), board=$('#field'), fx=$('#effects');
 const ctx=board.getContext('2d'), ink=fx.getContext('2d');
-const sounds=createGameSound(soundBank),soundButton=$('#sound');
+const soundButton=$('#sound'),sounds=createGameSound(soundBank,null,soundIcon);
 function soundIcon(){
   soundButton.setAttribute('aria-pressed',String(sounds.enabled));
+  soundButton.toggleAttribute('data-waiting',sounds.waiting);
   soundButton.title=sounds.enabled?'静音':'开启声音';
 }
 let view='title',step=0,mine=null,elapsed=0,previous=0,particles=[],loaded=false;
@@ -747,13 +768,18 @@ function act(action){
   }
 }
 document.querySelectorAll('button').forEach(b=>b.onclick=()=>{b.blur();act(b.dataset.action)});
-soundButton.onclick=()=>{soundButton.blur();sounds.toggle();soundIcon()};
-// 在用户操作中激活音频，兼容手机浏览器的自动播放限制。
+soundButton.onclick=()=>{soundButton.blur();sounds.toggle()};
+// 封面自动尝试播放；若浏览器仍挂起声音，在首次有效操作中继续。
 function wakeSound(event){
+  if(document.hidden)return;
+  // 从微信浮层返回时，部分 WebView 只恢复触摸，未发送窗口 focus。
+  if(away&&event.isTrusted&&event.type!=='WeixinJSBridgeReady')background(false);
   if(soundButton.contains(event.target))return;
-  sounds.wake();soundIcon();
+  if(sounds.waiting)sounds.wake();
 }
-document.addEventListener('click',wakeSound,true);
+for(const name of ['pointerdown','touchend','click'])
+  document.addEventListener(name,wakeSound,{capture:true,passive:true});
+document.addEventListener('WeixinJSBridgeReady',wakeSound,{once:true});
 document.addEventListener('keydown',event=>{
   if(!event.repeat&&['Space','Enter','ArrowDown'].includes(event.code))wakeSound(event);
 },true);
@@ -797,7 +823,9 @@ addEventListener('keydown',e=>{
   if(view==='play')castHook();
   else act(({title:'story',story:'next',ready:'go',lost:'go',won:'ready',pause:'go'})[view]);
 });
+let away=false;
 function background(value){
+  away=value;
   if(value)act('pause');
   sounds.background(value);
 }
@@ -913,7 +941,9 @@ Promise.all([...document.images].map(img=>img.decode())).then(()=>{
     const g=c.getContext('2d');g.scale(4,4);g.imageSmoothingQuality='high';
     ore(g,{x:20,y:18,r:loot[kind].r,kind});
   });
-  loaded=true;show('title');$('#loading').hidden=true;requestAnimationFrame(loop);
+  loaded=true;show('title');$('#loading').hidden=true;
+  sounds.background(document.hidden);
+  requestAnimationFrame(loop);
 }).catch(()=>$('#loading').textContent='图片未能载入，请打开完整的单文件版。');
 </script>
 </body>
